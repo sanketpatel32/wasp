@@ -13,14 +13,14 @@ import Wasp.Cli.Console.Reporter (Reporter (..))
 import qualified Wasp.Message as Msg
 import qualified Wasp.Util.TextStyle as TextStyle
 
-makeTerminalReporter :: Terminal -> Reporter
-makeTerminalReporter terminal =
+makeTerminalReporter :: Terminal -> (String -> String) -> Reporter
+makeTerminalReporter terminal filterText =
   Reporter
     { send = sendMessage,
       runTaskWithStatusReport = runTaskBySendingMessages sendMessage
     }
   where
-    sendMessage = Terminal.writeLine terminal . renderMessage
+    sendMessage = Terminal.writeLine terminal . filterText . renderMessage
 
 -- | Reports a task with a start message and a success message. An empty
 -- running text means that there is no start message.
@@ -44,13 +44,13 @@ renderMessage (Msg.Warning title msg) =
   waspWarns $ asWaspWarningMessage (title ++ ":") ++ msg
 
 waspSays :: String -> String
-waspSays what = TextStyle.applyStyles [TextStyle.Yellow] what
+waspSays = TextStyle.styleMessage
 
 waspWarns :: String -> String
-waspWarns what = TextStyle.applyStyles [TextStyle.Magenta] what
+waspWarns = TextStyle.styleNotice
 
 waspScreams :: String -> String
-waspScreams what = TextStyle.applyStyles [TextStyle.Red] what
+waspScreams = TextStyle.styleError
 
 asWaspStartMessage :: String -> String
 asWaspStartMessage = waspMessageWithEmoji "🐝"
