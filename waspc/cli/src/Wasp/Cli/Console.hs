@@ -10,12 +10,14 @@ import Data.Maybe (isJust)
 import qualified Data.Text as T
 import System.Environment (lookupEnv)
 import Wasp.Cli.Console.Capabilities (Capabilities (..), Surroundings (..), decideCapabilities)
+import Wasp.Cli.Console.Internal.OutputStyle (OutputStyle (..))
 import Wasp.Cli.Console.Internal.Terminal (InteractiveTerminal, Terminal, isPromptInputEOF)
 import qualified Wasp.Cli.Console.Internal.Terminal as Terminal
 import Wasp.Cli.Console.Internal.TerminalPrompter (makeTerminalPrompter)
 import Wasp.Cli.Console.Internal.TerminalReporter (makeTerminalReporter)
 import Wasp.Cli.Console.Prompter (Prompter)
 import Wasp.Cli.Console.Reporter (Reporter (..))
+import qualified Wasp.Job as Job
 import Wasp.Util (checkIfOnCi)
 import Wasp.Util.IO.Process (WriteOutput)
 import qualified Wasp.Util.TextStyle as TextStyle
@@ -42,15 +44,13 @@ initConsole = do
   terminal <- Terminal.newTerminal
   interactiveTerminal <- Terminal.getInteractiveTerminal terminal
   capabilities <- decideCapabilities <$> getSurroundings interactiveTerminal
+  let outputStyle = if capabilities.canStyleOutput then Styled else Plain
   return
     Console
-      { reporter = (if capabilities.canStyleOutput then interactiveReporter else plainReporter) terminal,
-        writeRawOutput = (if capabilities.canStyleOutput then writeRawOutputWithStyles else writeRawOutputWithoutStyles) terminal,
+      { reporter = makeTerminalReporter terminal outputStyle,
+        writeRawOutput = makeWriteRawOutput terminal outputStyle,
         writeData = Terminal.writeToStdout terminal,
-        prompter =
-          if capabilities.canPrompt
-            then (if capabilities.canStyleOutput then interactivePrompter else plainPrompter) <$> interactiveTerminal
-            else Nothing
+        prompter = if capabilities.canPrompt then makeTerminalPrompter outputStyle <$> interactiveTerminal else Nothing
       }
 
 -- | This is the only place that looks at where Wasp runs to decide how to talk
@@ -64,31 +64,9 @@ getSurroundings interactiveTerminal = do
   noColor <- lookupEnv "NO_COLOR"
   return Surroundings {isInputTerminal, isOutputTerminal, isOnCi, terminalType, noColor}
 
--- | For a terminal that a user is looking at.
-interactiveReporter :: Terminal -> Reporter
-interactiveReporter terminal = makeTerminalReporter terminal keepStyles
-
--- | For output that ends up in a file, a pipe, or a terminal that can't show
--- styles. Everything is the same as in the interactive one, minus the styles.
-plainReporter :: Terminal -> Reporter
-plainReporter terminal = makeTerminalReporter terminal TextStyle.stripStyles
-
-writeRawOutputWithStyles :: Terminal -> WriteOutput
-writeRawOutputWithStyles = Terminal.writeRawOutput
-
-writeRawOutputWithoutStyles :: Terminal -> WriteOutput
-writeRawOutputWithoutStyles terminal outputStream = Terminal.writeRawOutput terminal outputStream . T.pack . TextStyle.stripStyles . T.unpack
-
-interactivePrompter :: InteractiveTerminal -> Prompter
-interactivePrompter = makeTerminalPrompter keepStyles
-
-plainPrompter :: InteractiveTerminal -> Prompter
-plainPrompter = makeTerminalPrompter TextStyle.stripStyles
-
-type TextFilter = String -> String
-
-keepStyles :: TextFilter
-keepStyles = id
+makeWriteRawOutput :: Terminal -> OutputStyle -> WriteOutput
+makeWriteRawOutput terminal Styled = Terminal.writeRawOutput terminal
+makeWriteRawOutput terminal Plain = \outputStream -> Terminal.writeRawOutput terminal outputStream . T.pack . TextStyle.stripStyles . T.unpack
 
 -- | Whether what Wasp writes ends up in a terminal.
 isOutputShownInTerminal :: IO Bool

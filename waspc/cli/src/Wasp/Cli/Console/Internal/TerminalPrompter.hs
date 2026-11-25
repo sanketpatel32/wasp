@@ -12,35 +12,36 @@ import Data.List.NonEmpty (NonEmpty ((:|)))
 import qualified Data.List.NonEmpty as NE
 import qualified Data.Text as T
 import Text.Read (readMaybe)
+import Wasp.Cli.Console.Internal.OutputStyle (OutputStyle (..), renderInOutputStyle)
 import Wasp.Cli.Console.Internal.Terminal (InteractiveTerminal, putLine, putStrFlush, putString, readLine)
 import Wasp.Cli.Console.Prompter (IsOption (..), Prompter (Prompter))
 import qualified Wasp.Cli.Console.Prompter as Prompter
 import qualified Wasp.Util.TextStyle as TextStyle
 
-makeTerminalPrompter :: (String -> String) -> InteractiveTerminal -> Prompter
-makeTerminalPrompter filterText interactiveTerminal =
+makeTerminalPrompter :: OutputStyle -> InteractiveTerminal -> Prompter
+makeTerminalPrompter outputStyle interactiveTerminal =
   Prompter
-    { Prompter.askForInput = askForInput filterText interactiveTerminal,
-      Prompter.askForRequiredInput = askForRequiredInput filterText interactiveTerminal,
-      Prompter.askForConfirmation = askForConfirmation filterText interactiveTerminal,
-      Prompter.askToChoose = askToChoose filterText interactiveTerminal
+    { Prompter.askForInput = askForInput outputStyle interactiveTerminal,
+      Prompter.askForRequiredInput = askForRequiredInput outputStyle interactiveTerminal,
+      Prompter.askForConfirmation = askForConfirmation outputStyle interactiveTerminal,
+      Prompter.askToChoose = askToChoose outputStyle interactiveTerminal
     }
 
-askForRequiredInput :: (String -> String) -> InteractiveTerminal -> String -> IO String
-askForRequiredInput filterText terminal question = repeatIfNull filterText terminal $ askForInput filterText terminal question
+askForRequiredInput :: OutputStyle -> InteractiveTerminal -> String -> IO String
+askForRequiredInput outputStyle terminal question = repeatIfNull outputStyle terminal $ askForInput outputStyle terminal question
 
 -- | Asks a yes/no question. Only "y" or "yes" (case-insensitive) count as yes.
-askForConfirmation :: (String -> String) -> InteractiveTerminal -> String -> IO Bool
-askForConfirmation filterText terminal question = do
-  answer <- askForInput filterText terminal (question <> " [y/N]")
+askForConfirmation :: OutputStyle -> InteractiveTerminal -> String -> IO Bool
+askForConfirmation outputStyle terminal question = do
+  answer <- askForInput outputStyle terminal (question <> " [y/N]")
   return $ map toLower answer `elem` ["y", "yes"]
 
-askToChoose :: forall o. (IsOption o) => (String -> String) -> InteractiveTerminal -> String -> NonEmpty o -> IO o
+askToChoose :: forall o. (IsOption o) => OutputStyle -> InteractiveTerminal -> String -> NonEmpty o -> IO o
 askToChoose _ _ _ (singleOption :| []) = return singleOption
-askToChoose filterText terminal question options = do
-  putLine terminal $ filterText $ TextStyle.applyStyles [TextStyle.Bold] question
-  putLine terminal $ filterText showIndexedOptions
-  answer <- prompt filterText terminal
+askToChoose outputStyle terminal question options = do
+  putLine terminal $ renderInOutputStyle outputStyle $ TextStyle.applyStyles [TextStyle.Bold] question
+  putLine terminal $ renderInOutputStyle outputStyle showIndexedOptions
+  answer <- prompt outputStyle terminal
   getOptionMatchingAnswer answer & maybe printErrorAndAskAgain return
   where
     getOptionMatchingAnswer :: String -> Maybe o
@@ -59,8 +60,8 @@ askToChoose filterText terminal question options = do
 
     printErrorAndAskAgain :: IO o
     printErrorAndAskAgain = do
-      putLine terminal $ filterText $ TextStyle.styleError "Invalid selection. Type the name or the index of the option."
-      askToChoose filterText terminal question options
+      putLine terminal $ renderInOutputStyle outputStyle $ TextStyle.styleError "Invalid selection. Type the name or the index of the option."
+      askToChoose outputStyle terminal question options
 
     showIndexedOptions :: String
     showIndexedOptions = intercalate "\n" $ showIndexedOption <$> zip [1 ..] (NE.toList options)
@@ -93,27 +94,27 @@ askToChoose filterText terminal question options = do
     isDefaultOption :: o -> Bool
     isDefaultOption option = showOption option == showOption defaultOption
 
-askForInput :: (String -> String) -> InteractiveTerminal -> String -> IO String
-askForInput filterText terminal question = do
-  putString terminal $ filterText $ TextStyle.applyStyles [TextStyle.Bold] question
-  prompt filterText terminal
+askForInput :: OutputStyle -> InteractiveTerminal -> String -> IO String
+askForInput outputStyle terminal question = do
+  putString terminal $ renderInOutputStyle outputStyle $ TextStyle.applyStyles [TextStyle.Bold] question
+  prompt outputStyle terminal
 
-repeatIfNull :: (Foldable t) => (String -> String) -> InteractiveTerminal -> IO (t a) -> IO (t a)
-repeatIfNull filterText terminal action = repeatUntil filterText terminal null "This field cannot be empty." action
+repeatIfNull :: (Foldable t) => OutputStyle -> InteractiveTerminal -> IO (t a) -> IO (t a)
+repeatIfNull outputStyle terminal action = repeatUntil outputStyle terminal null "This field cannot be empty." action
 
-repeatUntil :: (String -> String) -> InteractiveTerminal -> (a -> Bool) -> String -> IO a -> IO a
-repeatUntil filterText terminal predicate errorMessage action = do
+repeatUntil :: OutputStyle -> InteractiveTerminal -> (a -> Bool) -> String -> IO a -> IO a
+repeatUntil outputStyle terminal predicate errorMessage action = do
   result <- action
   if predicate result
     then do
-      putLine terminal $ filterText $ TextStyle.styleError errorMessage
-      repeatUntil filterText terminal predicate errorMessage action
+      putLine terminal $ renderInOutputStyle outputStyle $ TextStyle.styleError errorMessage
+      repeatUntil outputStyle terminal predicate errorMessage action
     else return result
 
 -- | Prompts for the user's answer and reads it.. Reaching the end of input
 -- while waiting for an answer (Ctrl+D) throws an error 'isPromptInputEOF'
 -- recognizes.
-prompt :: (String -> String) -> InteractiveTerminal -> IO String
-prompt filterText terminal = do
-  putStrFlush terminal $ filterText $ TextStyle.styleAccent " ▸ "
+prompt :: OutputStyle -> InteractiveTerminal -> IO String
+prompt outputStyle terminal = do
+  putStrFlush terminal $ renderInOutputStyle outputStyle $ TextStyle.styleAccent " ▸ "
   T.unpack . T.strip . T.pack <$> readLine terminal
