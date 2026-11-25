@@ -1,3 +1,5 @@
+{-# LANGUAGE RankNTypes #-}
+
 module Wasp.Cli.Console
   ( Console (..),
     initConsole,
@@ -6,6 +8,8 @@ module Wasp.Cli.Console
   )
 where
 
+import Control.Monad.Catch (MonadMask, bracket_)
+import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.Maybe (isJust)
 import qualified Data.Text as T
 import System.Environment (lookupEnv)
@@ -17,6 +21,7 @@ import Wasp.Cli.Console.Internal.TerminalPrompter (makeTerminalPrompter)
 import Wasp.Cli.Console.Internal.TerminalReporter (makeTerminalReporter)
 import Wasp.Cli.Console.Prompter (Prompter)
 import Wasp.Cli.Console.Reporter (Reporter (..))
+import qualified Wasp.Job as Job
 import Wasp.Util (checkIfOnCi)
 import Wasp.Util.IO.Process (WriteOutput)
 import qualified Wasp.Util.TextStyle as TextStyle
@@ -34,7 +39,14 @@ data Console = Console
     writeData :: String -> IO (),
     -- | Missing when there is nobody to answer the questions. The code that
     -- wants to ask one decides what to do then.
-    prompter :: Maybe Prompter
+    prompter :: Maybe Prompter,
+    -- | Runs an action that writes to the terminal or reads from it on its
+    -- own, e.g. a tool that asks the user questions. Wasp keeps its own
+    -- changing parts (like a spinner) off the screen until the action ends.
+    --
+    -- Record dot syntax doesn't work on this field, so call it as
+    -- @handOverTerminal console@.
+    handOverTerminal :: forall m a. (MonadIO m, MonadMask m) => m a -> m a
   }
 
 initConsole :: IO Console
@@ -49,7 +61,11 @@ initConsole = do
       { reporter = makeTerminalReporter terminal outputStyle,
         writeRawOutput = makeWriteRawOutput terminal outputStyle,
         writeData = Terminal.writeToStdout terminal,
-        prompter = if capabilities.canPrompt then makeTerminalPrompter outputStyle <$> interactiveTerminal else Nothing
+        prompter = if capabilities.canPrompt then makeTerminalPrompter outputStyle <$> interactiveTerminal else Nothing,
+        handOverTerminal =
+          bracket_
+            (liftIO $ Terminal.suspendLiveLine terminal)
+            (liftIO $ Terminal.resumeLiveLine terminal)
       }
 
 -- | This is the only place that looks at where Wasp runs to decide how to talk

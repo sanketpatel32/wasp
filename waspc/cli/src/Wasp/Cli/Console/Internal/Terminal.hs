@@ -14,6 +14,10 @@ module Wasp.Cli.Console.Internal.Terminal
     writeRawOutput,
     InteractiveTerminal,
     getInteractiveTerminal,
+    showLiveLine,
+    hideLiveLine,
+    suspendLiveLine,
+    resumeLiveLine,
     isOutputTerminal,
     setLineBufferingForOutput,
     isPromptInputEOF,
@@ -24,34 +28,174 @@ module Wasp.Cli.Console.Internal.Terminal
   )
 where
 
+import Control.Concurrent (threadDelay)
+import Control.Concurrent.Async (Async)
+import qualified Control.Concurrent.Async as Async
+import Control.Concurrent.MVar (MVar, modifyMVar_, newMVar)
+import Control.Exception (finally)
+import Control.Monad (forever, unless, when)
 import qualified Data.Text as T
 import qualified Data.Text.IO as T.IO
 import System.IO (BufferMode (LineBuffering), Handle, hFlush, hIsTerminalDevice, hSetBuffering, stderr, stdin, stdout)
 import System.IO.Error (ioeGetHandle, isEOFError)
 import Wasp.Util.IO.Process (OutputStream (..))
+import qualified Wasp.Util.TextStyle as TextStyle
 
 -- | The terminal that Wasp runs in. There should only be a single one, created
 -- at startup. It stands for the process's stdin, stdout and stderr.
-data Terminal = Terminal
+--
+-- Everything that is written goes through its lock, so that two writers
+-- never mix their output, and nothing is written over the live line.
+newtype Terminal = Terminal (MVar TerminalState)
+
+data TerminalState = TerminalState
+  { -- | The texts of the live lines that were asked for and not hidden yet. Only
+    -- the latest one is on the screen. The ones before it come back as the
+    -- later ones get hidden.
+    liveLineTexts :: [String],
+    spinnerFrameIndex :: Int,
+    -- | Redraws the live line to make its spinner turn. Runs for as long as
+    -- there is a live line.
+    spinner :: Maybe (Async ()),
+    -- | See 'suspendLiveLine'.
+    liveLineSuspensionsCount :: Int,
+    isPromptOpen :: Bool,
+    -- | While the live line is on the screen, a line is written out only
+    -- once it's complete, because the live line needs a row of its own. These
+    -- are the unfinished ends of what was written so far.
+    unfinishedStdoutLine :: T.Text,
+    unfinishedStderrLine :: T.Text
+  }
 
 newTerminal :: IO Terminal
-newTerminal = return Terminal
+newTerminal =
+  Terminal
+    <$> newMVar
+      TerminalState
+        { liveLineTexts = [],
+          spinnerFrameIndex = 0,
+          spinner = Nothing,
+          liveLineSuspensionsCount = 0,
+          isPromptOpen = False,
+          unfinishedStdoutLine = "",
+          unfinishedStderrLine = ""
+        }
 
 writeLine :: Terminal -> String -> IO ()
-writeLine Terminal = putStrLn
+writeLine terminal = writeToStdout terminal . (++ "\n")
 
 writeToStdout :: Terminal -> String -> IO ()
-writeToStdout Terminal = putStr
+writeToStdout terminal = write terminal stdout . T.pack
 
 writeRawOutput :: Terminal -> OutputStream -> T.Text -> IO ()
-writeRawOutput Terminal outputStream output = T.IO.hPutStr outputHandle output >> hFlush outputHandle
-  where
-    outputHandle = getOutputStreamHandle outputStream
+writeRawOutput terminal = write terminal . getOutputStreamHandle
 
 getOutputStreamHandle :: OutputStream -> Handle
 getOutputStreamHandle Stdout = stdout
 getOutputStreamHandle Stderr = stderr
 
+-- | While the live line is on the screen, the text goes above it.
+write :: Terminal -> Handle -> T.Text -> IO ()
+write terminal handle text = modifyState terminal $ \state ->
+  if isLiveLineOnScreen state
+    then do
+      eraseLiveLine
+      let (completeLines, unfinishedLine) = T.breakOnEnd "\n" $ getUnfinishedLine handle state <> text
+      writeAndFlush handle completeLines
+      drawLiveLine state
+      return $ setUnfinishedLine handle unfinishedLine state
+    else writeAndFlush handle text >> return state
+
+-- | Shows the text on a line that stays the last one on the screen, with a
+-- spinner in front of it, until 'hideLiveLine' is called. If a live line is
+-- already there, the text takes its place until then.
+showLiveLine :: Terminal -> String -> IO ()
+showLiveLine terminal text = modifyState terminal $ \state -> do
+  spinner <- maybe (Async.async $ turnSpinner terminal) return state.spinner
+  changeLiveLine (return ()) state state {liveLineTexts = text : state.liveLineTexts, spinner = Just spinner}
+
+-- | Takes the latest live line off the screen. Nothing of it stays there.
+hideLiveLine :: Terminal -> IO ()
+hideLiveLine terminal = modifyState terminal $ \state -> do
+  let remainingLiveLineTexts = drop 1 state.liveLineTexts
+  when (null remainingLiveLineTexts) $ mapM_ Async.cancel state.spinner
+  changeLiveLine (return ()) state $
+    state
+      { liveLineTexts = remainingLiveLineTexts,
+        spinner = if null remainingLiveLineTexts then Nothing else state.spinner
+      }
+
+-- | Takes the live line off the screen until 'resumeLiveLine' is called, for
+-- the time in which something else than Wasp writes to the terminal or reads
+-- from it. Whatever Wasp writes in that time is written out right away.
+suspendLiveLine :: Terminal -> IO ()
+suspendLiveLine terminal = modifyState terminal $ \state ->
+  changeLiveLine (return ()) state state {liveLineSuspensionsCount = state.liveLineSuspensionsCount + 1}
+
+resumeLiveLine :: Terminal -> IO ()
+resumeLiveLine terminal = modifyState terminal $ \state ->
+  changeLiveLine (return ()) state state {liveLineSuspensionsCount = state.liveLineSuspensionsCount - 1}
+
+turnSpinner :: Terminal -> IO ()
+turnSpinner terminal = forever $ do
+  threadDelay spinnerFrameDurationInMicroseconds
+  modifyState terminal $ \state -> do
+    let stateWithNextFrame = state {spinnerFrameIndex = (state.spinnerFrameIndex + 1) `mod` length spinnerFrames}
+    when (isLiveLineOnScreen stateWithNextFrame) $ eraseLiveLine >> drawLiveLine stateWithNextFrame
+    return stateWithNextFrame
+  where
+    spinnerFrameDurationInMicroseconds = 80 * 1000
+
+-- | Takes the live line of the current state off the screen, runs the action
+-- and puts the live line of the new state on the screen. If the live line is
+-- gone in the new state, a line that was waiting to be completed is written
+-- out first.
+changeLiveLine :: IO () -> TerminalState -> TerminalState -> IO TerminalState
+changeLiveLine action currentState newState = do
+  when (isLiveLineOnScreen currentState) eraseLiveLine
+  if isLiveLineOnScreen newState
+    then action >> drawLiveLine newState >> return newState
+    else do
+      writeAndFlush stdout newState.unfinishedStdoutLine
+      writeAndFlush stderr newState.unfinishedStderrLine
+      action
+      return newState {unfinishedStdoutLine = "", unfinishedStderrLine = ""}
+
+isLiveLineOnScreen :: TerminalState -> Bool
+isLiveLineOnScreen state =
+  not (null state.liveLineTexts) && state.liveLineSuspensionsCount == 0 && not state.isPromptOpen
+
+drawLiveLine :: TerminalState -> IO ()
+drawLiveLine state = case state.liveLineTexts of
+  [] -> return ()
+  latestText : _ -> writeAndFlush stdout $ T.pack $ TextStyle.styleAccent spinnerFrame ++ " " ++ latestText
+  where
+    spinnerFrame = spinnerFrames !! state.spinnerFrameIndex
+
+-- | Moves the cursor to the start of the line it is on and erases that line.
+eraseLiveLine :: IO ()
+eraseLiveLine = writeAndFlush stdout $ T.pack $ "\r" ++ TextStyle.ansiEscapeCode ++ TextStyle.ansiEraseLineCode
+
+spinnerFrames :: [String]
+spinnerFrames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+
+getUnfinishedLine :: Handle -> TerminalState -> T.Text
+getUnfinishedLine handle state
+  | handle == stderr = state.unfinishedStderrLine
+  | otherwise = state.unfinishedStdoutLine
+
+setUnfinishedLine :: Handle -> T.Text -> TerminalState -> TerminalState
+setUnfinishedLine handle unfinishedLine state
+  | handle == stderr = state {unfinishedStderrLine = unfinishedLine}
+  | otherwise = state {unfinishedStdoutLine = unfinishedLine}
+
+writeAndFlush :: Handle -> T.Text -> IO ()
+writeAndFlush handle text = unless (T.null text) $ T.IO.hPutStr handle text >> hFlush handle
+
+modifyState :: Terminal -> (TerminalState -> IO TerminalState) -> IO ()
+modifyState (Terminal stateVar) = modifyMVar_ stateVar
+
+-- | A terminal with somebody at it who can answer questions.
 newtype InteractiveTerminal = InteractiveTerminal Terminal
 
 -- This is the only way to get an interactive terminal.
@@ -82,16 +226,18 @@ isPromptInputEOF :: IOError -> Bool
 isPromptInputEOF e = isEOFError e && ioeGetHandle e == Just stdin
 
 putLine :: InteractiveTerminal -> String -> IO ()
-putLine (InteractiveTerminal _) = putStrLn
+putLine interactiveTerminal msg = putStrFlush interactiveTerminal $ msg <> "\n"
 
 putString :: InteractiveTerminal -> String -> IO ()
-putString (InteractiveTerminal _) = putStr
+putString = putStrFlush
 
 -- Explicit flush ensures prompt messages are printed immediately on all systems.
+-- The live line is off the screen from then on until the answer is read.
 putStrFlush :: InteractiveTerminal -> String -> IO ()
-putStrFlush (InteractiveTerminal _) msg = do
-  putStr msg
-  hFlush stdout
+putStrFlush (InteractiveTerminal terminal) msg = modifyState terminal $ \state ->
+  changeLiveLine (writeAndFlush stdout $ T.pack msg) state state {isPromptOpen = True}
 
 readLine :: InteractiveTerminal -> IO String
-readLine (InteractiveTerminal _) = getLine
+readLine (InteractiveTerminal terminal) = getLine `finally` closePrompt
+  where
+    closePrompt = modifyState terminal $ \state -> changeLiveLine (return ()) state state {isPromptOpen = False}
