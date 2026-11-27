@@ -1,6 +1,7 @@
 module Wasp.Cli.Console
   ( Console (..),
     initConsole,
+    isOutputShownInTerminal,
     isPromptInputEOF,
   )
 where
@@ -27,6 +28,7 @@ data Console = Console
 
 initConsole :: IO Console
 initConsole = do
+  Terminal.setLineBufferingForOutput
   terminal <- Terminal.newTerminal
   interactiveTerminal <- Terminal.getInteractiveTerminal terminal
   return
@@ -35,3 +37,7 @@ initConsole = do
         writeRawOutput = Terminal.writeRawOutput terminal,
         prompter = makeTerminalPrompter <$> interactiveTerminal
       }
+
+-- | Whether what Wasp writes ends up in a terminal.
+isOutputShownInTerminal :: IO Bool
+isOutputShownInTerminal = Terminal.isOutputTerminal
