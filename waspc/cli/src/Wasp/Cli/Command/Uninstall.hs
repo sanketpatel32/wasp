@@ -15,7 +15,6 @@ import Wasp.Cli.Command.Call (Arguments)
 import Wasp.Cli.Command.Message (cliSendMessageC)
 import Wasp.Cli.Console (Console (..))
 import Wasp.Cli.Console.Prompter (Prompter (..))
-import Wasp.Cli.Console.Reporter (Reporter (..))
 import Wasp.Cli.FileSystem
   ( getHomeDir,
     getUserCacheDir,
